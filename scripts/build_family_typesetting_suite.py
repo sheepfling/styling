@@ -928,13 +928,27 @@ def build(style_path: Path, content_path: Path, output_override: Path | None = N
         if src.exists(): shutil.copy2(src, package_sources / name)
     bundle_fonts = bool(style.get("bundle_fonts", False))
     portable_style = json.loads(json.dumps(style))
+    # Preserve the private preview, but render the portable web proof with
+    # local font fallbacks so its CSS never points at an omitted font file.
+    package_web_style = style
+    if include_web and not bundle_fonts:
+        restricted_fonts = {
+            Path(face["web_file"]).resolve()
+            for face in style["type"].values()
+            if face.get("web_file")
+        }
+        package_web_style = style | {
+            "type": {role: {key: value for key, value in face.items() if key != "web_file"}
+                     for role, face in style["type"].items()},
+            "web_assets": [p for p in style.get("web_assets", []) if Path(p).resolve() not in restricted_fonts],
+        }
     for face in portable_style["type"].values():
         face.pop("source_path", None)
         face.pop("build_path", None)
         if not bundle_fonts:
             face.pop("web_file", None)
         elif face.get("web_file"):
-            face["web_file"] = "fonts/" + Path(face["web_file"]).name
+            face["web_file"] = "fonts/web/" + Path(face["web_file"]).name
     portable_style["sources"] = [{"path": item["bundle_path"], "sha256": item["sha256"],
                                    "rights": item["rights"], "use": item["use"]} for item in original_sources]
     portable_style["identity_asset"] = "assets/" + Path(style["source_identity_asset"]).name if style.get("source_identity_asset") else None
@@ -946,26 +960,43 @@ def build(style_path: Path, content_path: Path, output_override: Path | None = N
     portable_style["accent_asset"] = "assets/" + Path(style["source_accent_asset"]).name if style.get("source_accent_asset") else None
     portable_style.pop("source_accent_asset", None)
     portable_style["srgb_icc"] = "assets/sRGB.icc"
-    portable_style["web_assets"] = ["assets/" + Path(p).name for p in style.get("web_assets", [])]
+    portable_style["web_assets"] = ["assets/" + Path(p).name for p in package_web_style.get("web_assets", [])]
     portable_style["licenses"] = [{"path": "licenses/" + Path(item["path"]).name} for item in style.get("licenses", [])]
     portable_style["output_dir"] = "proof-output"
     (package_sources / "style.json").write_text(json.dumps(portable_style, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     shutil.copy2(out / "build-report.json", package_sources / "build-report.json")
+    packaged_web = package_sources / "web-light"
     if include_web:
-        shutil.copytree(web_dir, package_sources / "web-light", dirs_exist_ok=True)
+        if bundle_fonts:
+            shutil.copytree(web_dir, packaged_web, dirs_exist_ok=True)
+        else:
+            packaged_web_hashes = html_document(package_web_style, content, packaged_web, work)
+            packaged_report = report | {"web": report["web"] | {
+                "static_checks": verify_web_output(packaged_web),
+                "files": packaged_web_hashes,
+            }}
+            (package_sources / "build-report.json").write_text(
+                json.dumps(packaged_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
     if style.get("include_pdf_in_package", True):
         (package_sources / "pdf").mkdir(exist_ok=True)
         for pdf in pdf_dir.glob("*.pdf"):
             shutil.copy2(pdf, package_sources / "pdf" / pdf.name)
     if bundle_fonts:
         shutil.copytree(work_fonts, package_sources / "fonts", dirs_exist_ok=True)
+        for face in style["type"].values():
+            if face.get("web_file"):
+                web_font = Path(face["web_file"])
+                font_dir = package_sources / "fonts" / "web"
+                font_dir.mkdir(exist_ok=True)
+                shutil.copy2(web_font, font_dir / web_font.name)
         (package_sources / "licenses").mkdir(parents=True, exist_ok=True)
         for item in style.get("licenses", []):
             shutil.copy2(item["path"], package_sources / "licenses" / Path(item["path"]).name)
     if (work / "assets").exists():
         shutil.copytree(work / "assets", package_sources / "assets", dirs_exist_ok=True)
-    if (web_dir / "assets").exists():
-        shutil.copytree(web_dir / "assets", package_sources / "assets", dirs_exist_ok=True)
+    if (packaged_web / "assets").exists():
+        shutil.copytree(packaged_web / "assets", package_sources / "assets", dirs_exist_ok=True)
     web_note = ("Web output is static source; browser behavior is not verified." if include_web else
                 "Web-light output was omitted from this bounded proof build.")
     readme = ["# {} typography proof package".format(style["display_name"]), "",

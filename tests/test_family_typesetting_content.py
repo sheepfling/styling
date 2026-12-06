@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILDER_PATH = ROOT / "scripts/build_family_typesetting_suite.py"
@@ -46,6 +49,66 @@ def sample_content():
 
 
 class FamilyTypesettingContentTests(unittest.TestCase):
+    def test_editable_archive_respects_web_font_redistribution_policy(self):
+        for bundle_fonts in (False, True):
+            with self.subTest(bundle_fonts=bundle_fonts), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for name in ("print.otf", "web.woff2", "badge.svg", "profile.icc"):
+                    (root / name).write_bytes(name.encode())
+                content = sample_content()
+                style = {
+                    "family_id": "sample", "display_name": "Sample", "status": "draft",
+                    "profile_version": "0.1.0", "output_dir": "proof",
+                    "type": {role: {"path": "print.otf", "family": "Sample Face", "web_file": "web.woff2"} for role in ("display", "body", "strong")},
+                    "role_map": {role: "body" for role in BUILDER.SHARED_TYPE_ROLES},
+                    "colors": {"page": "#FFFFFF", "ink": "#111111", "muted": "#666666", "accent": "#008000"},
+                    "accents": {}, "sources": [], "srgb_icc": "profile.icc",
+                    "web_assets": ["badge.svg", "web.woff2"], "bundle_fonts": bundle_fonts,
+                }
+                style_path = root / "style.json"
+                content_path = root / "content.json"
+                style_path.write_text(json.dumps(style), encoding="utf-8")
+                content_path.write_text(json.dumps(content), encoding="utf-8")
+
+                def fake_run(command, cwd):
+                    tool = Path(command[0]).stem
+                    if tool == "tectonic":
+                        (cwd / "compiled" / "one-page.pdf").write_bytes(b"synthetic")
+                        return ""
+                    if tool == "pdftotext":
+                        return content["title"] + " TYPOGRAPHY STUDY"
+                    if tool == "pdffonts":
+                        return "header\nseparator\nfont yes yes yes 0 0"
+                    raise AssertionError(command)
+
+                with (
+                    mock.patch.object(BUILDER, "run", side_effect=fake_run),
+                    mock.patch.object(BUILDER, "pdf_page_count", return_value=1),
+                    mock.patch.object(BUILDER, "has_srgb_output_intent", return_value=False),
+                    mock.patch.object(BUILDER, "tex_preamble", return_value=""),
+                ):
+                    report = BUILDER.build(style_path, content_path, root / "out", only_outputs=("one-page",))
+                with zipfile.ZipFile(report["editable_source_zip"]) as archive:
+                    names = archive.namelist()
+                    for asset in ("assets/badge.svg", "web-light/assets/badge.svg"):
+                        self.assertEqual(archive.read(asset), b"badge.svg")
+                    css = archive.read("web-light/styles.css").decode()
+                    archived_style = json.loads(archive.read("style.json"))
+                    if bundle_fonts:
+                        self.assertEqual(archive.read("web-light/assets/web.woff2"), b"web.woff2")
+                        self.assertEqual(archive.read("fonts/print.otf"), b"print.otf")
+                        self.assertIn('url("assets/web.woff2")', css)
+                        web_path = archived_style["type"]["body"]["web_file"]
+                        self.assertEqual(archive.read(web_path), b"web.woff2")
+                    else:
+                        self.assertFalse(any(name.endswith((".otf", ".woff2")) for name in names))
+                        self.assertNotIn("web.woff2", css)
+                        self.assertIn('local("Sample Face")', css)
+                        self.assertNotIn("web_file", archived_style["type"]["body"])
+                        self.assertEqual(archived_style["web_assets"], ["assets/badge.svg"])
+                        receipt = json.loads(archive.read("build-report.json"))
+                        self.assertNotIn("assets/web.woff2", receipt["web"]["files"])
+
     def test_compact_outputs_use_caller_supplied_copy(self):
         content = sample_content()
         style = {
